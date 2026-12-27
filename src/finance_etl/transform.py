@@ -1,6 +1,30 @@
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal
+
 import pandas as pd
+
+
+def cents(value: Decimal) -> int:
+    if not value.is_finite():
+        raise ValueError("Nonfinite financial value")
+    return int((value * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def totals(frame: pd.DataFrame) -> dict:
+    control = {}
+    for entity, currency, amount in frame[["entity", "currency", "amount"]].itertuples(index=False, name=None):
+        if pd.isna(entity) or pd.isna(currency) or not str(entity).strip() or not str(currency).strip():
+            raise ValueError("Missing accounting scope")
+        key = (entity, currency)
+        count, value = control.get(key, (0, 0))
+        control[key] = count + 1, value + cents(Decimal(str(amount)))
+    return control
+
+
+def reconcile(source: pd.DataFrame, output: pd.DataFrame) -> None:
+    if totals(source) != totals(output):
+        raise ValueError("Source row counts or currency totals differ")
 
 
 def build_dim_accounts(chart_of_accounts: pd.DataFrame) -> pd.DataFrame:
@@ -17,7 +41,7 @@ def fx_to_base(fx_rates: pd.DataFrame, base_currency: str) -> pd.DataFrame:
 
 
 def add_fx_amount_base(df: pd.DataFrame, fx: pd.DataFrame, base_currency: str) -> pd.DataFrame:
-    out = df.copy()
+    out = df.reset_index(drop=True).copy()
     out["date"] = pd.to_datetime(out["date"])
     out["date_key"] = out["date"].dt.date
     out["rate"] = 1.0
@@ -30,6 +54,7 @@ def add_fx_amount_base(df: pd.DataFrame, fx: pd.DataFrame, base_currency: str) -
         out = out.merge(
             fx_lookup,
             how="left",
+            validate="many_to_one",
             left_on=["date_key", "currency"],
             right_on=["date", "from_currency"],
             suffixes=("", "_fx"),
@@ -41,7 +66,13 @@ def add_fx_amount_base(df: pd.DataFrame, fx: pd.DataFrame, base_currency: str) -
         missing = out[out["rate"].isna()][["date_key", "currency"]].drop_duplicates()
         raise ValueError(f"Missing FX rates for:\n{missing}")
 
-    out["amount_base"] = (out["amount"] * out["rate"]).round(2)
+    reconcile(df, out)
+    if (out["rate"] <= 0).any():
+        raise ValueError("Invalid FX rate")
+    out["amount_base"] = [
+        cents(Decimal(str(value)) * Decimal(str(rate))) / 100
+        for value, rate in zip(out["amount"], out["rate"], strict=True)
+    ]
     out.drop(columns=["date_key"], inplace=True)
     return out
 
@@ -80,7 +111,10 @@ def to_fact_transactions(
     inv["account_code"] = inv["movement_type"].map(
         {"issue": "50000001", "receipt": "10000001", "adjustment": "10000001"}
     )
-    inv["amount"] = (inv["qty"] * inv["unit_cost"]).round(2)
+    inv["amount"] = [
+        cents(Decimal(str(qty)) * Decimal(str(cost))) / 100
+        for qty, cost in zip(inv["qty"], inv["unit_cost"], strict=True)
+    ]
     inv.loc[inv["movement_type"] == "issue", "amount"] = -inv.loc[inv["movement_type"] == "issue", "amount"]
     inv["description"] = inv["movement_type"] + " " + inv["sku"]
     inv = inv[["date", "entity", "source", "document_id", "account_code", "currency", "amount", "description"]]
